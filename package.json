@@ -7,7 +7,8 @@
     "test": "tests"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "scan": "node src/cli.js"
   },
   "repository": {
     "type": "git",
@@ -23,5 +24,10 @@
   "homepage": "https://github.com/RajeshJeedimalla/dharma-deepam-night-research-crew#readme",
   "devDependencies": {
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "^1.9.0",
+    "@future-agi/omega-memory": "^1.9.0",
+    "@future-agi/omega-sdk": "^1.9.0"
   }
 }
