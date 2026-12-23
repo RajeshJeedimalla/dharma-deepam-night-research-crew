@@ -1,0 +1,27 @@
+{
+  "name": "dharma-deepam-night-research-crew",
+  "version": "1.0.0",
+  "description": "Autonomous AI agent team for overnight code maintenance, documentation checks, and quality verification using Omega, Tirion and SonarQube.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RajeshJeedimalla/dharma-deepam-night-research-crew.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/RajeshJeedimalla/dharma-deepam-night-research-crew/issues"
+  },
+  "homepage": "https://github.com/RajeshJeedimalla/dharma-deepam-night-research-crew#readme",
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  }
+}
