@@ -2,6 +2,17 @@ import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export function defineReviewerAgent(harness, repositoryRoot, findings) {
+  const root = path.resolve(repositoryRoot);
+
+  function isInsideRepository(filePath) {
+    const relative = path.relative(root, filePath);
+
+    return relative !== '' &&
+      !relative.startsWith(`..${path.sep}`) &&
+      relative !== '..' &&
+      !path.isAbsolute(relative);
+  }
+
   return harness.defineAgentProcess({
     name: 'documentation-reviewer-agent',
     duty: 'independently verify reported broken documentation links',
@@ -21,13 +32,16 @@ export function defineReviewerAgent(harness, repositoryRoot, findings) {
       for (const finding of findings) {
         if (finding.type !== 'missing-file') continue;
 
-        const sourcePath = path.resolve(repositoryRoot, finding.source);
+        const sourcePath = path.resolve(root, finding.source);
         const targetPath = path.resolve(
           path.dirname(sourcePath),
           finding.target
         );
 
-        if (!sourcePath.startsWith(`${path.resolve(repositoryRoot)}${path.sep}`)) {
+        if (
+          !isInsideRepository(sourcePath) ||
+          !isInsideRepository(targetPath)
+        ) {
           continue;
         }
 
