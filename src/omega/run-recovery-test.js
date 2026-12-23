@@ -15,10 +15,12 @@ const ready = await new Promise((resolve, reject) => {
   child.stdout.on('data', (chunk) => {
     output += chunk.toString();
 
-    const line = output.split('\n').find((item) => item.trim());
-    if (line) {
+    for (const line of output.split('\n')) {
+      if (!line.trim()) continue;
+
       try {
         resolve(JSON.parse(line));
+        return;
       } catch {}
     }
   });
@@ -32,7 +34,6 @@ const ready = await new Promise((resolve, reject) => {
 console.log('Checkpoint confirmed:', ready);
 
 child.kill('SIGKILL');
-
 await new Promise((resolve) => child.once('exit', resolve));
 console.log('Worker terminated forcefully.');
 
@@ -58,8 +59,52 @@ try {
       event.tags?.includes('recovery-test')
   );
 
-  console.log('Checkpoint recovered:', Boolean(checkpoint));
-  console.log('Recovered content:', checkpoint?.content?.text);
+  if (!checkpoint?.content?.text) {
+    throw new Error('Original checkpoint could not be recovered.');
+  }
+
+  console.log('Checkpoint recovered:', true);
+  console.log('Recovered content:', checkpoint.content.text);
+
+  const replacement = harness.defineAgentProcess({
+    name: 'recovery-replacement-agent',
+    duty: 'resume work from a recovered checkpoint',
+    main: async (ctx) => {
+      const recoveredText = checkpoint.content.text;
+
+      if (recoveredText !== 'Checkpoint saved before interruption') {
+        throw new Error('Recovered checkpoint content is invalid.');
+      }
+
+      ctx.memory.append(
+        {
+          text: 'Work resumed successfully from recovered checkpoint',
+          data: {
+            resumedFromProcess: ready.processId,
+            checkpointVerified: true
+          }
+        },
+        {
+          kind: 'observe',
+          tags: ['recovery-test', 'resumed']
+        }
+      );
+
+      return {
+        resumed: true,
+        previousProcessId: ready.processId
+      };
+    }
+  });
+
+  const result = await replacement.start();
+
+  if (result.record.status !== 'stopped' || !result.value?.resumed) {
+    throw new Error('Replacement agent did not complete recovery.');
+  }
+
+  console.log('Replacement agent status:', result.record.status);
+  console.log('Recovery completed:', result.value.resumed);
 
 } finally {
   await harness.stop();
