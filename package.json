@@ -8,7 +8,8 @@
   },
   "scripts": {
     "test": "vitest run",
-    "scan": "node src/cli.js"
+    "scan": "node src/cli.js",
+    "omega": "node src/omega/run-crew.js"
   },
   "repository": {
     "type": "git",
@@ -16,7 +17,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "type": "module",
   "bugs": {
     "url": "https://github.com/RajeshJeedimalla/dharma-deepam-night-research-crew/issues"
