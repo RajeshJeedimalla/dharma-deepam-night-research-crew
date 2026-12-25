@@ -1,7 +1,7 @@
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
-export function defineReviewerAgent(harness, repositoryRoot, findings) {
+export function defineReviewerAgent(harness, repositoryRoot, findings, runId) {
   const root = path.resolve(repositoryRoot);
 
   function isInsideRepository(filePath) {
@@ -62,7 +62,7 @@ export function defineReviewerAgent(harness, repositoryRoot, findings) {
 
       ctx.memory.append({
         text: `Independent review completed. Verified ${verified.length} finding(s).`,
-        data: { verified }
+      data: { verified, runId }
       }, {
         kind: 'observe',
         tags: ['documentation-review', 'verified-findings']
