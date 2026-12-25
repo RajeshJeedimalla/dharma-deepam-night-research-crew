@@ -1,6 +1,6 @@
 import { scanDocumentation } from '../scanner/documentationScanner.js';
 
-export function defineDocumentationAgent(harness, repositoryRoot) {
+export function defineDocumentationAgent(harness, repositoryRoot, runId) {
   return harness.defineAgentProcess({
     name: 'documentation-research-agent',
     duty: 'find broken local documentation links',
@@ -16,7 +16,7 @@ export function defineDocumentationAgent(harness, repositoryRoot) {
 
       ctx.memory.append({
         text: `Scan completed. Found ${findings.length} issue(s).`,
-        data: { findings }
+        data: { findings, runId }
       }, {
         kind: 'observe',
         tags: ['documentation-scan', 'checkpoint']
