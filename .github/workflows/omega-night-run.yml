@@ -1,0 +1,59 @@
+name: Omega Night Research Run
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  omega-night-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Omega crew continuously
+        shell: bash
+        run: |
+          mkdir -p run-evidence
+          START=$(date -u +%s)
+          END=$((START + 20700))
+
+          echo "RUN_STARTED_UTC=$(date -u -Is)" | tee run-evidence/run.log
+
+          while [ "$(date -u +%s)" -lt "$END" ]; do
+            echo "CYCLE_STARTED_UTC=$(date -u -Is)" | tee -a run-evidence/run.log
+
+            if node src/omega/run-crew.js >> run-evidence/run.log 2>&1; then
+              echo "CYCLE_STATUS=SUCCESS UTC=$(date -u -Is)" | tee -a run-evidence/run.log
+            else
+              echo "CYCLE_STATUS=FAILED UTC=$(date -u -Is)" | tee -a run-evidence/run.log
+              exit 1
+            fi
+
+            sleep 60
+          done
+
+          echo "RUN_COMPLETED_UTC=$(date -u -Is)" | tee -a run-evidence/run.log
+
+      - name: Upload execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: omega-night-run-evidence
+          path: |
+            run-evidence/
+            .omega/
+          retention-days: 30
