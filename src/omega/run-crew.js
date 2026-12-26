@@ -1,3 +1,4 @@
+
 import { randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -8,6 +9,7 @@ import {
 import path from 'node:path';
 
 import { bootHarness } from './harness.js';
+import { acquireExecutionLock } from './execution-lock.js';
 import { defineDocumentationAgent } from '../agents/documentationAgent.js';
 import { defineReviewerAgent } from '../agents/reviewerAgent.js';
 
@@ -19,7 +21,8 @@ const stateDirectory = path.resolve(
 
 const runStateFile = path.join(stateDirectory, 'crew-run-state.json');
 
-const harness = await bootHarness(stateDirectory);
+let harness;
+let releaseExecutionLock;
 
 async function loadRunState() {
   try {
@@ -65,6 +68,13 @@ function interruptForTest(message) {
 }
 
 try {
+  // Acquire the execution lock before starting Omega.
+  releaseExecutionLock = await acquireExecutionLock(stateDirectory);
+
+  console.log('Crew execution lock acquired.');
+
+  harness = await bootHarness(stateDirectory);
+
   console.log('Starting Dharma Deepam Research Crew...');
 
   const previousState = await loadRunState();
@@ -214,5 +224,14 @@ try {
   );
 
 } finally {
-  await harness.stop();
+  try {
+    if (harness) {
+      await harness.stop();
+    }
+  } finally {
+    if (releaseExecutionLock) {
+      await releaseExecutionLock();
+      console.log('Crew execution lock released.');
+    }
+  }
 }
