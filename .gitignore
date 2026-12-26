@@ -162,3 +162,6 @@ vite.config.ts.timestamp-*
 !.env.example
 coverage/
 .DS_Store
+
+# Omega runtime state
+.omega/
