@@ -60,127 +60,116 @@ function startWorker() {
   );
 }
 
-function waitForOutput(child, expected, timeoutMs = TIMEOUT_MS) {
+function waitForOutput(child, expected, stream = 'stdout') {
   return new Promise((resolve, reject) => {
-    let stdout = '';
-    let stderr = '';
+    let output = '';
+    let settled = false;
+
+    const source = child[stream];
 
     const cleanup = () => {
       clearTimeout(timer);
-      child.stdout.off('data', onStdout);
-      child.stderr.off('data', onStderr);
+      source.off('data', onData);
       child.off('exit', onExit);
       child.off('error', onError);
     };
 
-    const checkOutput = () => {
-      const combined = stdout + stderr;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      callback(value);
+    };
 
-      if (combined.includes(expected)) {
-        cleanup();
-        resolve(combined);
+    const onData = chunk => {
+      output += chunk.toString();
+
+      if (output.includes(expected)) {
+        finish(resolve, output);
       }
-    };
-
-    const onStdout = chunk => {
-      stdout += chunk.toString();
-      checkOutput();
-    };
-
-    const onStderr = chunk => {
-      stderr += chunk.toString();
-      checkOutput();
     };
 
     const onExit = code => {
-      cleanup();
-      reject(new Error(
-        `Worker exited before "${expected}". Code: ${code}\n` +
-        `stdout: ${stdout}\nstderr: ${stderr}`
-      ));
+      finish(
+        reject,
+        new Error(
+          `Worker exited with code ${code} before output "${expected}". ` +
+          `Captured output: ${output}`
+        )
+      );
     };
 
-    const onError = error => {
-      cleanup();
-      reject(error);
-    };
+    const onError = error => finish(reject, error);
 
     const timer = setTimeout(() => {
-      cleanup();
+      child.kill('SIGKILL');
 
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
+      finish(
+        reject,
+        new Error(
+          `Timed out after ${TIMEOUT_MS}ms waiting for "${expected}". ` +
+          `Captured output: ${output}`
+        )
+      );
+    }, TIMEOUT_MS);
 
-      reject(new Error(
-        `Timeout waiting for "${expected}" after ${timeoutMs}ms.\n` +
-        `stdout: ${stdout}\nstderr: ${stderr}`
-      ));
-    }, timeoutMs);
-
-    child.stdout.on('data', onStdout);
-    child.stderr.on('data', onStderr);
+    source.on('data', onData);
     child.once('exit', onExit);
     child.once('error', onError);
   });
 }
 
-function waitForExit(child, timeoutMs = TIMEOUT_MS) {
-  if (child.exitCode !== null) {
-    return Promise.resolve(child.exitCode);
-  }
-
+function waitForExit(child) {
   return new Promise((resolve, reject) => {
-    const cleanup = () => {
+    if (child.exitCode !== null) {
+      resolve(child.exitCode);
+      return;
+    }
+
+    let settled = false;
+
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       child.off('exit', onExit);
       child.off('error', onError);
+      callback(value);
     };
 
-    const onExit = code => {
-      cleanup();
-      resolve(code);
-    };
-
-    const onError = error => {
-      cleanup();
-      reject(error);
-    };
+    const onExit = code => finish(resolve, code);
+    const onError = error => finish(reject, error);
 
     const timer = setTimeout(() => {
-      cleanup();
-
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-
-      reject(new Error(
-        `Worker did not exit within ${timeoutMs}ms.`
-      ));
-    }, timeoutMs);
+      child.kill('SIGKILL');
+      finish(
+        reject,
+        new Error(`Worker did not exit within ${TIMEOUT_MS}ms.`)
+      );
+    }, TIMEOUT_MS);
 
     child.once('exit', onExit);
     child.once('error', onError);
   });
 }
 
-const workers = [];
+let processA;
+let processB;
 
 try {
   console.log('=== EXECUTION LOCK CONCURRENCY TEST ===');
 
-  const processA = startWorker();
-  workers.push(processA);
+  processA = startWorker();
 
   await waitForOutput(processA, 'LOCK_ACQUIRED');
   console.log('Process A acquired execution lock.');
 
-  const processB = startWorker();
-  workers.push(processB);
+  processB = startWorker();
 
   await waitForOutput(
     processB,
-    'Another Crew instance is running'
+    'Another Crew instance is running',
+    'stderr'
   );
 
   const codeB = await waitForExit(processB);
@@ -193,14 +182,9 @@ try {
 
   console.log('Process B was rejected successfully.');
 
-  const releaseOutput = waitForOutput(
-    processA,
-    'LOCK_RELEASED'
-  );
-
   processA.stdin.write('release');
 
-  await releaseOutput;
+  await waitForOutput(processA, 'LOCK_RELEASED');
 
   const codeA = await waitForExit(processA);
 
@@ -212,7 +196,9 @@ try {
 
   console.log('Process A released execution lock.');
 
-  const { acquireExecutionLock } = await import('./execution-lock.js');
+  const { acquireExecutionLock } = await import(
+    './execution-lock.js'
+  );
 
   const release = await acquireExecutionLock(stateDirectory);
 
@@ -221,14 +207,14 @@ try {
   await release();
 
   console.log('=== ALL CONCURRENCY TESTS PASSED ===');
-} catch (error) {
-  console.error('\n=== CONCURRENCY TEST FAILED ===');
-  console.error(error);
-  process.exitCode = 1;
 } finally {
-  for (const worker of workers) {
-    if (worker.exitCode === null && worker.signalCode === null) {
-      worker.kill('SIGKILL');
+  for (const child of [processA, processB]) {
+    if (
+      child &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      child.kill('SIGKILL');
     }
   }
 
