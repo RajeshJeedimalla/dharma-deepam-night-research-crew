@@ -1,5 +1,6 @@
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import {
   mkdtemp,
   mkdir,
@@ -9,44 +10,139 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { acquireExecutionLock } from './execution-lock.js';
 
-const tempDirectory = await mkdtemp(
-  path.join(os.tmpdir(), 'omega-stale-lock-test-')
-);
+const lockModule = pathToFileURL(
+  path.join(process.cwd(), 'src/omega/execution-lock.js')
+).href;
+
+function startWorker(stateDirectory) {
+  const workerCode = `
+    const { acquireExecutionLock } = await import(
+      ${JSON.stringify(lockModule)}
+    );
+
+    let release;
+
+    try {
+      release = await acquireExecutionLock(
+        process.env.OMEGA_TEST_STATE_DIR
+      );
+    } catch (error) {
+      console.log('LOCK_REJECTED:' + error.message);
+      process.exit(2);
+    }
+
+    console.log('LOCK_ACQUIRED');
+
+    process.stdin.once('data', async () => {
+      try {
+        await release();
+        console.log('LOCK_RELEASED');
+        process.exit(0);
+      } catch (error) {
+        console.error(error);
+        process.exit(1);
+      }
+    });
+  `;
+
+  return spawn(
+    process.execPath,
+    ['--input-type=module', '-e', workerCode],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        OMEGA_TEST_STATE_DIR: stateDirectory
+      },
+      stdio: ['pipe', 'pipe', 'pipe']
+    }
+  );
+}
+
+function waitForWorkerEvents(workers, expectedCount) {
+  return new Promise((resolve, reject) => {
+    const events = [];
+    const buffers = new Map();
+
+    for (const worker of workers) {
+      buffers.set(worker, '');
+
+      worker.stdout.on('data', chunk => {
+        const output = buffers.get(worker) + chunk.toString();
+        const lines = output.split('\n');
+
+        buffers.set(worker, lines.pop());
+
+        for (const line of lines) {
+          if (
+            line === 'LOCK_ACQUIRED' ||
+            line.startsWith('LOCK_REJECTED:')
+          ) {
+            events.push({ worker, line });
+          }
+        }
+
+        if (events.length === expectedCount) {
+          resolve(events);
+        }
+      });
+
+      worker.once('error', reject);
+
+      worker.once('exit', code => {
+        if (events.length < expectedCount && code !== null) {
+          const remaining = buffers.get(worker);
+
+          if (
+            remaining &&
+            (remaining === 'LOCK_ACQUIRED' ||
+              remaining.startsWith('LOCK_REJECTED:'))
+          ) {
+            events.push({ worker, line: remaining });
+          }
+
+          if (events.length === expectedCount) {
+            resolve(events);
+          }
+        }
+      });
+    }
+  });
+}
 
 async function runStaleLockTest() {
-  console.log('\n=== STALE LOCK RECOVERY TEST ===');
+  const stateDirectory = await mkdtemp(
+    path.join(os.tmpdir(), 'omega-stale-lock-test-')
+  );
+
+  const workers = [];
 
   try {
+    console.log('=== STALE LOCK RECOVERY TEST ===');
+
     // Scenario 1: Recover a stale lock.
     console.log('\n--- Scenario 1: Stale lock ---');
-
-    const stateDirectory = path.join(
-      tempDirectory,
-      'stale-lock-scenario'
-    );
 
     const lockDirectory = path.join(
       stateDirectory,
       'crew-execution.lock'
     );
 
-    const ownerFile = path.join(
-      lockDirectory,
-      'owner.json'
-    );
+    const ownerFile = path.join(lockDirectory, 'owner.json');
 
     await mkdir(lockDirectory, { recursive: true });
 
-    // Use a PID that should not exist.
     await writeFile(
       ownerFile,
       JSON.stringify({
         token: 'stale-test-token',
         pid: 2147483647,
         hostname: os.hostname(),
+        processStartTime: '1',
         startedAt: new Date().toISOString()
       }, null, 2)
     );
@@ -57,17 +153,8 @@ async function runStaleLockTest() {
       await readFile(ownerFile, 'utf8')
     );
 
-    assert.notEqual(
-      newOwner.token,
-      'stale-test-token',
-      'A new owner token should replace the stale token.'
-    );
-
-    assert.equal(
-      newOwner.pid,
-      process.pid,
-      'The current process should own the recovered lock.'
-    );
+    assert.notEqual(newOwner.token, 'stale-test-token');
+    assert.equal(newOwner.pid, process.pid);
 
     console.log('Stale lock recovered successfully.');
 
@@ -75,63 +162,106 @@ async function runStaleLockTest() {
 
     console.log('Recovered lock released successfully.');
 
-    // Scenario 2: Malformed owner information.
+    // Scenario 2: Preserve malformed owner data.
     console.log('\n--- Scenario 2: Malformed lock ---');
 
-    const malformedStateDirectory = path.join(
-      tempDirectory,
-      'malformed-lock-scenario'
-    );
-
-    const malformedLockDirectory = path.join(
-      malformedStateDirectory,
-      'crew-execution.lock'
-    );
-
-    const malformedOwnerFile = path.join(
-      malformedLockDirectory,
-      'owner.json'
-    );
-
-    await mkdir(malformedLockDirectory, {
-      recursive: true
-    });
+    await mkdir(lockDirectory, { recursive: true });
 
     const malformedContent = '{ invalid json';
 
-    await writeFile(
-      malformedOwnerFile,
-      malformedContent
-    );
+    await writeFile(ownerFile, malformedContent);
 
     await assert.rejects(
-      () => acquireExecutionLock(malformedStateDirectory),
-      /owner cannot be verified|manual inspection/i
-    );
-
-    const preservedContent = await readFile(
-      malformedOwnerFile,
-      'utf8'
+      () => acquireExecutionLock(stateDirectory),
+      /Execution lock owner cannot be verified/
     );
 
     assert.equal(
-      preservedContent,
-      malformedContent,
-      'Malformed lock information must not be deleted.'
+      await readFile(ownerFile, 'utf8'),
+      malformedContent
     );
 
     console.log('Malformed lock preserved safely.');
 
+    // Scenario 3: Two processes attempt stale recovery together.
+    console.log('\n--- Scenario 3: Simultaneous stale recovery ---');
+
+    await rm(lockDirectory, { recursive: true, force: true });
+    await mkdir(lockDirectory);
+
+    await writeFile(
+      ownerFile,
+      JSON.stringify({
+        token: 'simultaneous-stale-token',
+        pid: 2147483647,
+        hostname: os.hostname(),
+        processStartTime: '1',
+        startedAt: new Date().toISOString()
+      }, null, 2)
+    );
+
+    const workerA = startWorker(stateDirectory);
+    const workerB = startWorker(stateDirectory);
+
+    workers.push(workerA, workerB);
+
+    const events = await waitForWorkerEvents(
+      [workerA, workerB],
+      2
+    );
+
+    const acquired = events.filter(
+      event => event.line === 'LOCK_ACQUIRED'
+    );
+
+    const rejected = events.filter(
+      event => event.line.startsWith('LOCK_REJECTED:')
+    );
+
+    assert.equal(
+      acquired.length,
+      1,
+      'Exactly one process must acquire the recovered lock.'
+    );
+
+    assert.equal(
+      rejected.length,
+      1,
+      'The competing process must be rejected.'
+    );
+
+    console.log('Exactly one process acquired the stale lock.');
+    console.log('Competing recovery attempt was rejected.');
+
+    const winner = acquired[0].worker;
+
+    winner.stdin.write('release');
+
+    await new Promise((resolve, reject) => {
+      winner.once('exit', code => {
+        if (code === 0) resolve();
+        else reject(new Error(`Winning worker exited with code ${code}`));
+      });
+    });
+
+    console.log('Recovered lock released by winning process.');
+
     console.log('\n=== ALL STALE LOCK TESTS PASSED ===');
   } finally {
-    await rm(tempDirectory, {
+    for (const worker of workers) {
+      if (worker.exitCode === null && worker.signalCode === null) {
+        worker.kill('SIGKILL');
+      }
+    }
+
+    await rm(stateDirectory, {
       recursive: true,
       force: true
     });
   }
 }
 
-runStaleLockTest().catch((error) => {
+runStaleLockTest().catch(error => {
   console.error('\nSTALE LOCK TEST FAILED:');
   console.error(error);
   process.exitCode = 1;
