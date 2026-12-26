@@ -59,9 +59,11 @@ async function createStagedLock(stateDirectory, lockDirectory, owner) {
     return true;
   } catch (error) {
     await rm(stagingDirectory, { recursive: true, force: true });
+
     if (error.code === 'EEXIST' || error.code === 'ENOTEMPTY') {
       return false;
     }
+
     throw error;
   }
 }
@@ -71,7 +73,9 @@ async function isOwnerAlive(owner) {
     owner.hostname !== os.hostname() ||
     !Number.isInteger(owner.pid) ||
     owner.pid <= 0 ||
-    typeof owner.token !== 'string'
+    typeof owner.token !== 'string' ||
+    typeof owner.processStartTime !== 'string' ||
+    !/^\d+$/.test(owner.processStartTime)
   ) {
     throw new Error(
       'Execution lock owner cannot be verified. Manual inspection is required.'
@@ -103,13 +107,14 @@ async function isOwnerAlive(owner) {
     actualStartTime = await getProcessStartTime(owner.pid);
   } catch (error) {
     if (error.code === 'ENOENT') return false;
-    throw error;
+
+    throw new Error(
+      `Cannot verify lock owner process: ${error.message}`
+    );
   }
 
-  if (
-    typeof owner.processStartTime !== 'string' ||
-    actualStartTime !== owner.processStartTime
-  ) {
+  // A different start time means the original PID was reused.
+  if (actualStartTime !== owner.processStartTime) {
     return false;
   }
 
@@ -135,6 +140,12 @@ export async function acquireExecutionLock(stateDirectory) {
     startedAt: new Date().toISOString()
   };
 
+  if (typeof owner.processStartTime !== 'string') {
+    throw new Error(
+      'Cannot safely establish process identity on this platform.'
+    );
+  }
+
   if (!(await createStagedLock(stateDirectory, lockDirectory, owner))) {
     const observedOwner = await readOwner(ownerFile);
 
@@ -144,7 +155,6 @@ export async function acquireExecutionLock(stateDirectory) {
       );
     }
 
-    // Only one stale-recovery operation may run at a time.
     try {
       await mkdir(recoveryDirectory);
     } catch (error) {
@@ -154,6 +164,7 @@ export async function acquireExecutionLock(stateDirectory) {
           'Manual inspection is required if it does not finish.'
         );
       }
+
       throw error;
     }
 
@@ -183,7 +194,6 @@ export async function acquireExecutionLock(stateDirectory) {
       );
 
       if (movedOwner.token !== currentOwner.token) {
-        // Never delete a lock that changed ownership during takeover.
         try {
           await rename(staleDirectory, lockDirectory);
           staleDirectory = null;
@@ -194,7 +204,9 @@ export async function acquireExecutionLock(stateDirectory) {
           );
         }
 
-        throw new Error('Lock ownership changed during recovery. Retry.');
+        throw new Error(
+          'Lock ownership changed during recovery. Please retry.'
+        );
       }
 
       if (!(await createStagedLock(stateDirectory, lockDirectory, owner))) {
@@ -203,18 +215,17 @@ export async function acquireExecutionLock(stateDirectory) {
         );
       }
 
-      await rm(staleDirectory, { recursive: true, force: false });
+      await rm(staleDirectory, {
+        recursive: true,
+        force: false
+      });
+
       staleDirectory = null;
     } finally {
       await rm(recoveryDirectory, {
         recursive: true,
         force: true
       });
-
-      // Preserve any displaced directory if recovery did not finish.
-      if (staleDirectory) {
-        // Intentionally retained for manual inspection.
-      }
     }
   }
 
@@ -236,34 +247,30 @@ export async function acquireExecutionLock(stateDirectory) {
 
     await rename(lockDirectory, releaseDirectory);
 
-    try {
-      const movedOwner = await readOwner(
-        path.join(releaseDirectory, 'owner.json')
-      );
+    const movedOwner = await readOwner(
+      path.join(releaseDirectory, 'owner.json')
+    );
 
-      if (movedOwner.token !== owner.token) {
-        try {
-          await rename(releaseDirectory, lockDirectory);
-        } catch {
-          throw new Error(
-            'Lock ownership changed during release. ' +
-            'The displaced lock was preserved.'
-          );
-        }
-
+    if (movedOwner.token !== owner.token) {
+      try {
+        await rename(releaseDirectory, lockDirectory);
+      } catch {
         throw new Error(
-          'Execution lock ownership changed; refusing to release it.'
+          'Lock ownership changed during release. ' +
+          'The displaced lock was preserved.'
         );
       }
 
-      await rm(releaseDirectory, {
-        recursive: true,
-        force: false
-      });
-
-      released = true;
-    } catch (error) {
-      throw error;
+      throw new Error(
+        'Execution lock ownership changed; refusing to release it.'
+      );
     }
+
+    await rm(releaseDirectory, {
+      recursive: true,
+      force: false
+    });
+
+    released = true;
   };
 }

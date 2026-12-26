@@ -92,24 +92,6 @@ function waitForWorkerEvents(workers, expectedCount) {
       });
 
       worker.once('error', reject);
-
-      worker.once('exit', code => {
-        if (events.length < expectedCount && code !== null) {
-          const remaining = buffers.get(worker);
-
-          if (
-            remaining &&
-            (remaining === 'LOCK_ACQUIRED' ||
-              remaining.startsWith('LOCK_REJECTED:'))
-          ) {
-            events.push({ worker, line: remaining });
-          }
-
-          if (events.length === expectedCount) {
-            resolve(events);
-          }
-        }
-      });
     }
   });
 }
@@ -124,15 +106,15 @@ async function runStaleLockTest() {
   try {
     console.log('=== STALE LOCK RECOVERY TEST ===');
 
-    // Scenario 1: Recover a stale lock.
-    console.log('\n--- Scenario 1: Stale lock ---');
-
     const lockDirectory = path.join(
       stateDirectory,
       'crew-execution.lock'
     );
 
     const ownerFile = path.join(lockDirectory, 'owner.json');
+
+    // Scenario 1: Recover a stale lock.
+    console.log('\n--- Scenario 1: Stale lock ---');
 
     await mkdir(lockDirectory, { recursive: true });
 
@@ -183,8 +165,42 @@ async function runStaleLockTest() {
 
     console.log('Malformed lock preserved safely.');
 
-    // Scenario 3: Two processes attempt stale recovery together.
-    console.log('\n--- Scenario 3: Simultaneous stale recovery ---');
+    // Scenario 3: Missing process identity must not be treated as stale.
+    console.log('\n--- Scenario 3: Missing process identity ---');
+
+    await rm(lockDirectory, { recursive: true, force: true });
+    await mkdir(lockDirectory);
+
+    const unverifiableOwner = {
+      token: 'missing-identity-test-token',
+      pid: process.pid,
+      hostname: os.hostname(),
+      startedAt: new Date().toISOString()
+    };
+
+    await writeFile(
+      ownerFile,
+      JSON.stringify(unverifiableOwner, null, 2)
+    );
+
+    await assert.rejects(
+      () => acquireExecutionLock(stateDirectory),
+      /Execution lock owner cannot be verified/
+    );
+
+    const preservedOwner = JSON.parse(
+      await readFile(ownerFile, 'utf8')
+    );
+
+    assert.equal(
+      preservedOwner.token,
+      'missing-identity-test-token'
+    );
+
+    console.log('Unverifiable owner rejected and preserved.');
+
+    // Scenario 4: Two processes attempt stale recovery together.
+    console.log('\n--- Scenario 4: Simultaneous stale recovery ---');
 
     await rm(lockDirectory, { recursive: true, force: true });
     await mkdir(lockDirectory);
@@ -218,17 +234,8 @@ async function runStaleLockTest() {
       event => event.line.startsWith('LOCK_REJECTED:')
     );
 
-    assert.equal(
-      acquired.length,
-      1,
-      'Exactly one process must acquire the recovered lock.'
-    );
-
-    assert.equal(
-      rejected.length,
-      1,
-      'The competing process must be rejected.'
-    );
+    assert.equal(acquired.length, 1);
+    assert.equal(rejected.length, 1);
 
     console.log('Exactly one process acquired the stale lock.');
     console.log('Competing recovery attempt was rejected.');
