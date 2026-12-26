@@ -14,6 +14,8 @@ import { pathToFileURL } from 'node:url';
 
 import { acquireExecutionLock } from './execution-lock.js';
 
+const TIMEOUT_MS = 10000;
+
 const lockModule = pathToFileURL(
   path.join(process.cwd(), 'src/omega/execution-lock.js')
 ).href;
@@ -67,12 +69,40 @@ function waitForWorkerEvents(workers, expectedCount) {
   return new Promise((resolve, reject) => {
     const events = [];
     const buffers = new Map();
+    const handlers = new Map();
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+
+      for (const worker of workers) {
+        const handler = handlers.get(worker);
+
+        worker.stdout.off('data', handler.data);
+        worker.off('exit', handler.exit);
+        worker.off('error', onError);
+      }
+    };
+
+    const finish = (error, result) => {
+      if (settled) return;
+
+      settled = true;
+      cleanup();
+
+      if (error) reject(error);
+      else resolve(result);
+    };
+
+    const onError = error => finish(error);
 
     for (const worker of workers) {
       buffers.set(worker, '');
 
-      worker.stdout.on('data', chunk => {
-        const output = buffers.get(worker) + chunk.toString();
+      const dataHandler = chunk => {
+        const output =
+          buffers.get(worker) + chunk.toString();
+
         const lines = output.split('\n');
 
         buffers.set(worker, lines.pop());
@@ -87,12 +117,71 @@ function waitForWorkerEvents(workers, expectedCount) {
         }
 
         if (events.length === expectedCount) {
-          resolve(events);
+          finish(null, events);
         }
+      };
+
+      const exitHandler = code => {
+        finish(new Error(
+          `Worker exited before reporting its lock result. Code: ${code}`
+        ));
+      };
+
+      handlers.set(worker, {
+        data: dataHandler,
+        exit: exitHandler
       });
 
-      worker.once('error', reject);
+      worker.stdout.on('data', dataHandler);
+      worker.once('exit', exitHandler);
+      worker.once('error', onError);
     }
+
+    const timer = setTimeout(() => {
+      finish(new Error(
+        `Timed out after ${TIMEOUT_MS}ms waiting for ` +
+        `${expectedCount} worker results.`
+      ));
+    }, TIMEOUT_MS);
+  });
+}
+
+function waitForExit(worker, timeoutMs = TIMEOUT_MS) {
+  if (worker.exitCode !== null) {
+    return Promise.resolve(worker.exitCode);
+  }
+
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.off('exit', onExit);
+      worker.off('error', onError);
+    };
+
+    const onExit = code => {
+      cleanup();
+      resolve(code);
+    };
+
+    const onError = error => {
+      cleanup();
+      reject(error);
+    };
+
+    const timer = setTimeout(() => {
+      cleanup();
+
+      if (worker.exitCode === null && worker.signalCode === null) {
+        worker.kill('SIGKILL');
+      }
+
+      reject(new Error(
+        `Worker did not exit within ${timeoutMs}ms.`
+      ));
+    }, timeoutMs);
+
+    worker.once('exit', onExit);
+    worker.once('error', onError);
   });
 }
 
@@ -111,7 +200,10 @@ async function runStaleLockTest() {
       'crew-execution.lock'
     );
 
-    const ownerFile = path.join(lockDirectory, 'owner.json');
+    const ownerFile = path.join(
+      lockDirectory,
+      'owner.json'
+    );
 
     // Scenario 1: Recover a stale lock.
     console.log('\n--- Scenario 1: Stale lock ---');
@@ -165,10 +257,14 @@ async function runStaleLockTest() {
 
     console.log('Malformed lock preserved safely.');
 
-    // Scenario 3: Missing process identity must not be treated as stale.
+    // Scenario 3: Missing process identity.
     console.log('\n--- Scenario 3: Missing process identity ---');
 
-    await rm(lockDirectory, { recursive: true, force: true });
+    await rm(lockDirectory, {
+      recursive: true,
+      force: true
+    });
+
     await mkdir(lockDirectory);
 
     const unverifiableOwner = {
@@ -199,10 +295,14 @@ async function runStaleLockTest() {
 
     console.log('Unverifiable owner rejected and preserved.');
 
-    // Scenario 4: Two processes attempt stale recovery together.
+    // Scenario 4: Simultaneous stale recovery.
     console.log('\n--- Scenario 4: Simultaneous stale recovery ---');
 
-    await rm(lockDirectory, { recursive: true, force: true });
+    await rm(lockDirectory, {
+      recursive: true,
+      force: true
+    });
+
     await mkdir(lockDirectory);
 
     await writeFile(
@@ -234,29 +334,51 @@ async function runStaleLockTest() {
       event => event.line.startsWith('LOCK_REJECTED:')
     );
 
-    assert.equal(acquired.length, 1);
-    assert.equal(rejected.length, 1);
+    assert.equal(
+      acquired.length,
+      1,
+      'Exactly one process must acquire the recovered lock.'
+    );
+
+    assert.equal(
+      rejected.length,
+      1,
+      'The competing process must be rejected.'
+    );
 
     console.log('Exactly one process acquired the stale lock.');
     console.log('Competing recovery attempt was rejected.');
 
     const winner = acquired[0].worker;
 
+    const releaseOutput = waitForWorkerEvents(
+      [winner],
+      0
+    );
+
+    // Use the bounded exit helper for the winning worker.
     winner.stdin.write('release');
 
-    await new Promise((resolve, reject) => {
-      winner.once('exit', code => {
-        if (code === 0) resolve();
-        else reject(new Error(`Winning worker exited with code ${code}`));
-      });
-    });
+    const winnerExitCode = await waitForExit(winner);
+
+    // Keep the worker's release output available for diagnostics.
+    await releaseOutput.catch(() => {});
+
+    if (winnerExitCode !== 0) {
+      throw new Error(
+        `Winning worker exited with code ${winnerExitCode}.`
+      );
+    }
 
     console.log('Recovered lock released by winning process.');
 
     console.log('\n=== ALL STALE LOCK TESTS PASSED ===');
   } finally {
     for (const worker of workers) {
-      if (worker.exitCode === null && worker.signalCode === null) {
+      if (
+        worker.exitCode === null &&
+        worker.signalCode === null
+      ) {
         worker.kill('SIGKILL');
       }
     }
