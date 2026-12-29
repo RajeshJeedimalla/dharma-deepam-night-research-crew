@@ -69,6 +69,10 @@ function waitForWorkerEvents(workers, expectedCount) {
   return new Promise((resolve, reject) => {
     const events = [];
     const buffers = new Map();
+    const onDataHandlers = new Map();
+    const onErrorHandlers = new Map();
+    const onExitHandlers = new Map();
+
     let settled = false;
 
     const cleanup = () => {
@@ -83,25 +87,28 @@ function waitForWorkerEvents(workers, expectedCount) {
 
     const finish = (callback, value) => {
       if (settled) return;
+
       settled = true;
       cleanup();
       callback(value);
     };
 
-    const onDataHandlers = new Map();
-    const onErrorHandlers = new Map();
-    const onExitHandlers = new Map();
-
     function recordLine(worker, line) {
       if (
-        line === 'LOCK_ACQUIRED' ||
-        line.startsWith('LOCK_REJECTED:')
+        line !== 'LOCK_ACQUIRED' &&
+        !line.startsWith('LOCK_REJECTED:')
       ) {
-        events.push({ worker, line });
+        return;
+      }
 
-        if (events.length === expectedCount) {
-          finish(resolve, events);
-        }
+      if (events.some(event => event.worker === worker)) {
+        return;
+      }
+
+      events.push({ worker, line });
+
+      if (events.length === expectedCount) {
+        finish(resolve, events);
       }
     }
 
@@ -126,13 +133,18 @@ function waitForWorkerEvents(workers, expectedCount) {
 
         if (remaining) {
           recordLine(worker, remaining);
+          buffers.set(worker, '');
         }
 
-        if (!settled && events.length < expectedCount) {
+        if (
+          !settled &&
+          !events.some(event => event.worker === worker) &&
+          events.length < expectedCount
+        ) {
           finish(
             reject,
             new Error(
-              `Worker exited with code ${code} before all expected events.`
+              `Worker exited with code ${code} without reporting an event.`
             )
           );
         }
@@ -170,6 +182,7 @@ function waitForExit(worker) {
 
     const finish = (callback, value) => {
       if (settled) return;
+
       settled = true;
       clearTimeout(timer);
       worker.off('exit', onExit);
@@ -194,6 +207,15 @@ function waitForExit(worker) {
   });
 }
 
+async function writeOwner(lockDirectory, owner) {
+  await mkdir(lockDirectory, { recursive: true });
+
+  await writeFile(
+    path.join(lockDirectory, 'owner.json'),
+    JSON.stringify(owner, null, 2)
+  );
+}
+
 async function runStaleLockTest() {
   const stateDirectory = await mkdtemp(
     path.join(os.tmpdir(), 'omega-stale-lock-test-')
@@ -201,31 +223,26 @@ async function runStaleLockTest() {
 
   const workers = [];
 
+  const lockDirectory = path.join(
+    stateDirectory,
+    'crew-execution.lock'
+  );
+
+  const ownerFile = path.join(lockDirectory, 'owner.json');
+
   try {
     console.log('=== STALE LOCK RECOVERY TEST ===');
-
-    const lockDirectory = path.join(
-      stateDirectory,
-      'crew-execution.lock'
-    );
-
-    const ownerFile = path.join(lockDirectory, 'owner.json');
 
     // Scenario 1: Recover a stale lock.
     console.log('\n--- Scenario 1: Stale lock ---');
 
-    await mkdir(lockDirectory, { recursive: true });
-
-    await writeFile(
-      ownerFile,
-      JSON.stringify({
-        token: 'stale-test-token',
-        pid: 2147483647,
-        hostname: os.hostname(),
-        processStartTime: '1',
-        startedAt: new Date().toISOString()
-      }, null, 2)
-    );
+    await writeOwner(lockDirectory, {
+      token: 'stale-test-token',
+      pid: 2147483647,
+      hostname: os.hostname(),
+      processStartTime: '1',
+      startedAt: new Date().toISOString()
+    });
 
     const release = await acquireExecutionLock(stateDirectory);
 
@@ -263,26 +280,48 @@ async function runStaleLockTest() {
 
     console.log('Malformed lock preserved safely.');
 
-    // Scenario 3: Simultaneous stale recovery.
-    console.log('\n--- Scenario 3: Simultaneous stale recovery ---');
+    // Scenario 3: Reject unverifiable process identity.
+    console.log('\n--- Scenario 3: Missing process identity ---');
+
+    const missingIdentityOwner = {
+      token: 'missing-identity-token',
+      pid: process.pid,
+      hostname: os.hostname(),
+      startedAt: new Date().toISOString()
+    };
+
+    await writeFile(
+      ownerFile,
+      JSON.stringify(missingIdentityOwner, null, 2)
+    );
+
+    await assert.rejects(
+      () => acquireExecutionLock(stateDirectory),
+      /Execution lock owner cannot be verified/
+    );
+
+    assert.deepEqual(
+      JSON.parse(await readFile(ownerFile, 'utf8')),
+      missingIdentityOwner
+    );
+
+    console.log('Missing process identity rejected and preserved.');
+
+    // Scenario 4: Simultaneous stale recovery.
+    console.log('\n--- Scenario 4: Simultaneous stale recovery ---');
 
     await rm(lockDirectory, {
       recursive: true,
       force: true
     });
 
-    await mkdir(lockDirectory);
-
-    await writeFile(
-      ownerFile,
-      JSON.stringify({
-        token: 'simultaneous-stale-token',
-        pid: 2147483647,
-        hostname: os.hostname(),
-        processStartTime: '1',
-        startedAt: new Date().toISOString()
-      }, null, 2)
-    );
+    await writeOwner(lockDirectory, {
+      token: 'simultaneous-stale-token',
+      pid: 2147483647,
+      hostname: os.hostname(),
+      processStartTime: '1',
+      startedAt: new Date().toISOString()
+    });
 
     const workerA = startWorker(stateDirectory);
     const workerB = startWorker(stateDirectory);
@@ -318,8 +357,16 @@ async function runStaleLockTest() {
     console.log('Competing recovery attempt was rejected.');
 
     const winner = acquired[0].worker;
+    const loser = rejected[0].worker;
 
-    // Register the exit listener before requesting release.
+    const loserExitCode = await waitForExit(loser);
+
+    assert.equal(
+      loserExitCode,
+      2,
+      `Losing worker exited with code ${loserExitCode}.`
+    );
+
     const winnerExit = waitForExit(winner);
 
     winner.stdin.write('release');
