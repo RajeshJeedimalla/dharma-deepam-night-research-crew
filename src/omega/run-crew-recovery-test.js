@@ -11,9 +11,14 @@ const stateDirectory = path.resolve(
 
 const crewScript = path.resolve('src/omega/run-crew.js');
 const children = new Set();
+const terminationPromises = new WeakMap();
 
 const TIMEOUT_MS = 60000;
 const KILL_TIMEOUT_MS = 5000;
+
+function isExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
 
 function startCrew(stage = '') {
   const child = spawn(process.execPath, [crewScript], {
@@ -30,12 +35,71 @@ function startCrew(stage = '') {
   });
 
   children.add(child);
-
-  child.once('exit', () => {
-    children.delete(child);
-  });
+  child.once('exit', () => children.delete(child));
 
   return child;
+}
+
+async function terminateCrew(child) {
+  if (isExited(child)) {
+    children.delete(child);
+    return;
+  }
+
+  const existing = terminationPromises.get(child);
+  if (existing) return existing;
+
+  const termination = (async () => {
+    const exited = once(child, 'exit');
+
+    if (isExited(child)) {
+      children.delete(child);
+      return;
+    }
+
+    const killed = child.kill('SIGKILL');
+
+    if (!killed && !isExited(child)) {
+      throw new Error('Unable to terminate crew worker.');
+    }
+
+    if (!isExited(child)) {
+      let timer;
+
+      try {
+        await Promise.race([
+          exited,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `Crew worker did not exit within ${KILL_TIMEOUT_MS} ms.`
+                )
+              );
+            }, KILL_TIMEOUT_MS);
+          })
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!isExited(child)) {
+      throw new Error('Crew worker termination was not confirmed.');
+    }
+
+    children.delete(child);
+  })();
+
+  terminationPromises.set(child, termination);
+
+  try {
+    await termination;
+  } finally {
+    if (terminationPromises.get(child) === termination) {
+      terminationPromises.delete(child);
+    }
+  }
 }
 
 function collectOutput(child, marker = null) {
@@ -43,6 +107,7 @@ function collectOutput(child, marker = null) {
     let output = '';
     let stderr = '';
     let settled = false;
+    let timingOut = false;
 
     const finish = (error, value) => {
       if (settled) return;
@@ -55,11 +120,8 @@ function collectOutput(child, marker = null) {
       child.off('error', onError);
       child.off('exit', onExit);
 
-      if (error) {
-        reject(error);
-      } else {
-        resolve(value);
-      }
+      if (error) reject(error);
+      else resolve(value);
     };
 
     const onStdout = chunk => {
@@ -81,40 +143,46 @@ function collectOutput(child, marker = null) {
     };
 
     const onError = error => {
-      finish(error);
+      if (!timingOut) finish(error);
     };
 
     const onExit = code => {
+      if (timingOut) return;
+
       if (marker && output.includes(marker)) {
         return;
       }
 
       if (code === 0 && !marker) {
         finish(null, output);
-        return;
+      } else {
+        finish(
+          new Error(
+            `Crew exited unexpectedly. Code: ${code}\n${stderr}`
+          )
+        );
       }
-
-      finish(
-        new Error(
-          `Crew exited unexpectedly. Code: ${code}\n${stderr}`
-        )
-      );
     };
 
     const timer = setTimeout(() => {
-      const error = new Error(
-        `Timed out after ${TIMEOUT_MS / 1000} seconds.\n${stderr}`
+      timingOut = true;
+
+      void terminateCrew(child).then(
+        () => {
+          finish(
+            new Error(
+              `Crew timed out after ${TIMEOUT_MS / 1000} seconds.\n${stderr}`
+            )
+          );
+        },
+        cleanupError => {
+          finish(
+            new Error(
+              `Crew timed out and cleanup failed: ${cleanupError.message}\n${stderr}`
+            )
+          );
+        }
       );
-
-      finish(error);
-
-      void terminateCrew(child).catch(cleanupError => {
-        console.error(
-          'Worker cleanup failed:',
-          cleanupError
-        );
-        process.exitCode = 1;
-      });
     }, TIMEOUT_MS);
 
     child.stdout.on('data', onStdout);
@@ -122,58 +190,10 @@ function collectOutput(child, marker = null) {
     child.once('error', onError);
     child.once('exit', onExit);
 
-    // Handle a child that exited before listeners were attached.
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (isExited(child)) {
       onExit(child.exitCode);
     }
   });
-}
-
-async function terminateCrew(child) {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    children.delete(child);
-    return;
-  }
-
-  // Register the listener before sending the termination signal.
-  const exited = once(child, 'exit');
-
-  // Recheck after listener registration.
-  if (child.exitCode !== null || child.signalCode !== null) {
-    children.delete(child);
-    return;
-  }
-
-  const killed = child.kill('SIGKILL');
-
-  if (
-    !killed &&
-    child.exitCode === null &&
-    child.signalCode === null
-  ) {
-    throw new Error('Unable to terminate crew worker.');
-  }
-
-  let timeout;
-
-  try {
-    await Promise.race([
-      exited,
-      new Promise((_, reject) => {
-        timeout = setTimeout(() => {
-          reject(
-            new Error(
-              `Worker did not exit within ${KILL_TIMEOUT_MS} ms.`
-            )
-          );
-        }, KILL_TIMEOUT_MS);
-      })
-    ]);
-
-    children.delete(child);
-  } finally {
-    clearTimeout(timeout);
-  }
 }
 
 function assert(condition, message) {
@@ -202,16 +222,13 @@ async function main() {
 
   const originalRunId = extractRunId(firstOutput);
 
-  assert(
-    originalRunId,
-    'First run ID was not found.'
-  );
+  assert(originalRunId, 'First run ID was not found.');
 
   await terminateCrew(firstCrew);
 
   console.log('Research checkpoint saved; process terminated.');
 
-  // Phase 2: Recover research, complete review, then interrupt.
+  // Phase 2: Recover research and interrupt after review.
   console.log('\n--- Phase 2: Review checkpoint ---');
 
   const secondCrew = startCrew('review');
@@ -297,17 +314,13 @@ try {
   console.error(error);
   process.exitCode = 1;
 } finally {
-  const cleanupResults = await Promise.allSettled(
+  const results = await Promise.allSettled(
     [...children].map(child => terminateCrew(child))
   );
 
-  for (const result of cleanupResults) {
+  for (const result of results) {
     if (result.status === 'rejected') {
-      console.error(
-        'Worker cleanup error:',
-        result.reason
-      );
-
+      console.error('Worker cleanup failed:', result.reason);
       process.exitCode = 1;
     }
   }

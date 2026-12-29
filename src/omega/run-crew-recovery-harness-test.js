@@ -6,6 +6,11 @@ const TIMEOUT_MS = 1000;
 const KILL_TIMEOUT_MS = 5000;
 
 const children = new Set();
+const terminationPromises = new WeakMap();
+
+function isExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
 
 function startWorker(mode) {
   const scripts = {
@@ -30,18 +35,75 @@ function startWorker(mode) {
   const child = spawn(
     process.execPath,
     ['--input-type=module', '-e', scripts[mode]],
-    {
-      stdio: ['ignore', 'pipe', 'pipe']
-    }
+    { stdio: ['ignore', 'pipe', 'pipe'] }
   );
 
   children.add(child);
-
-  child.once('exit', () => {
-    children.delete(child);
-  });
+  child.once('exit', () => children.delete(child));
 
   return child;
+}
+
+async function terminateWorker(child) {
+  if (isExited(child)) {
+    children.delete(child);
+    return;
+  }
+
+  const existing = terminationPromises.get(child);
+  if (existing) return existing;
+
+  const termination = (async () => {
+    const exited = once(child, 'exit');
+
+    if (isExited(child)) {
+      children.delete(child);
+      return;
+    }
+
+    const killed = child.kill('SIGKILL');
+
+    if (!killed && !isExited(child)) {
+      throw new Error('Unable to terminate worker.');
+    }
+
+    if (!isExited(child)) {
+      let timer;
+
+      try {
+        await Promise.race([
+          exited,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `Worker did not exit within ${KILL_TIMEOUT_MS} ms.`
+                )
+              );
+            }, KILL_TIMEOUT_MS);
+          })
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!isExited(child)) {
+      throw new Error('Worker termination was not confirmed.');
+    }
+
+    children.delete(child);
+  })();
+
+  terminationPromises.set(child, termination);
+
+  try {
+    await termination;
+  } finally {
+    if (terminationPromises.get(child) === termination) {
+      terminationPromises.delete(child);
+    }
+  }
 }
 
 function collectOutput(child, marker = null) {
@@ -49,6 +111,7 @@ function collectOutput(child, marker = null) {
     let output = '';
     let stderr = '';
     let settled = false;
+    let timingOut = false;
 
     const finish = (error, value) => {
       if (settled) return;
@@ -77,9 +140,13 @@ function collectOutput(child, marker = null) {
       stderr += chunk.toString();
     };
 
-    const onError = error => finish(error);
+    const onError = error => {
+      if (!timingOut) finish(error);
+    };
 
     const onExit = code => {
+      if (timingOut) return;
+
       if (marker && output.includes(marker)) {
         return;
       }
@@ -96,15 +163,24 @@ function collectOutput(child, marker = null) {
     };
 
     const timer = setTimeout(() => {
-      finish(
-        new Error(
-          `Worker timed out after ${TIMEOUT_MS} ms.\n${stderr}`
-        )
-      );
+      timingOut = true;
 
-      void terminateWorker(child).catch(error => {
-        console.error('Timeout cleanup failed:', error);
-      });
+      void terminateWorker(child).then(
+        () => {
+          finish(
+            new Error(
+              `Worker timed out after ${TIMEOUT_MS} ms.\n${stderr}`
+            )
+          );
+        },
+        cleanupError => {
+          finish(
+            new Error(
+              `Worker timed out and cleanup failed: ${cleanupError.message}\n${stderr}`
+            )
+          );
+        }
+      );
     }, TIMEOUT_MS);
 
     child.stdout.on('data', onStdout);
@@ -112,55 +188,10 @@ function collectOutput(child, marker = null) {
     child.once('error', onError);
     child.once('exit', onExit);
 
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (isExited(child)) {
       onExit(child.exitCode);
     }
   });
-}
-
-async function terminateWorker(child) {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    children.delete(child);
-    return;
-  }
-
-  const exited = once(child, 'exit');
-
-  if (child.exitCode !== null || child.signalCode !== null) {
-    children.delete(child);
-    return;
-  }
-
-  const killed = child.kill('SIGKILL');
-
-  if (
-    !killed &&
-    child.exitCode === null &&
-    child.signalCode === null
-  ) {
-    throw new Error('Unable to terminate worker.');
-  }
-
-  let timer;
-
-  try {
-    await Promise.race([
-      exited,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          reject(
-            new Error(
-              `Worker did not exit within ${KILL_TIMEOUT_MS} ms.`
-            )
-          );
-        }, KILL_TIMEOUT_MS);
-      })
-    ]);
-
-    children.delete(child);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function assert(condition, message) {
@@ -184,14 +215,12 @@ async function testTimeoutAndTermination() {
 
   assert(timedOut, 'Worker timeout was not detected.');
 
-  await terminateWorker(worker);
-
   assert(
-    worker.exitCode !== null || worker.signalCode !== null,
+    isExited(worker),
     'Timed-out worker was not terminated.'
   );
 
-  console.log('Timeout detected and worker terminated.');
+  console.log('Timeout detected and termination confirmed.');
 }
 
 async function testEarlyExit() {
@@ -208,8 +237,7 @@ async function testEarlyExit() {
   }
 
   assert(failed, 'Early worker exit was not detected.');
-
-  await terminateWorker(worker);
+  assert(isExited(worker), 'Early-exit worker did not exit.');
 
   console.log('Early worker exit detected.');
 }
@@ -229,9 +257,11 @@ async function testMarkerThenExit() {
     'Expected marker was not detected.'
   );
 
-  await terminateWorker(worker);
+  await once(worker, 'exit');
 
-  console.log('Marker detected successfully.');
+  assert(isExited(worker), 'Worker exit was not confirmed.');
+
+  console.log('Marker detected and subsequent exit confirmed.');
 }
 
 async function testMultipleWorkerCleanup() {
@@ -259,11 +289,7 @@ async function testMultipleWorkerCleanup() {
   );
 
   assert(
-    workers.every(
-      worker =>
-        worker.exitCode !== null ||
-        worker.signalCode !== null
-    ),
+    workers.every(isExited),
     'At least one worker is still running.'
   );
 
