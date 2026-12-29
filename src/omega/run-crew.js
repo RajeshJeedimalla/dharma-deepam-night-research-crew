@@ -10,6 +10,7 @@ import path from 'node:path';
 
 import { bootHarness } from './harness.js';
 import { acquireExecutionLock } from './execution-lock.js';
+import { latestValidatedCheckpoint } from './checkpoint-validation.js';
 import { defineDocumentationAgent } from '../agents/documentationAgent.js';
 import { defineReviewerAgent } from '../agents/reviewerAgent.js';
 
@@ -49,15 +50,6 @@ async function saveRunState(state) {
   await rename(temporaryFile, runStateFile);
 }
 
-function latestEvent(memory, tag, runId) {
-  return memory
-    .filter(event =>
-      event.tags?.includes(tag) &&
-      event.content?.data?.runId === runId
-    )
-    .sort((a, b) => b.seq - a.seq)[0];
-}
-
 function interruptForTest(message) {
   console.log(message);
   process.stdout.write('READY_FOR_INTERRUPTION\n');
@@ -68,7 +60,6 @@ function interruptForTest(message) {
 }
 
 try {
-  // Acquire the execution lock before starting Omega.
   releaseExecutionLock = await acquireExecutionLock(stateDirectory);
 
   console.log('Crew execution lock acquired.');
@@ -101,10 +92,11 @@ try {
 
   let memory = harness.os.memory.list();
 
-  let researchCheckpoint = latestEvent(
+  let researchCheckpoint = latestValidatedCheckpoint(
     memory,
     'checkpoint',
-    runId
+    runId,
+    'findings'
   );
 
   let findings;
@@ -128,17 +120,18 @@ try {
 
     memory = harness.os.memory.list();
 
-    researchCheckpoint = latestEvent(
+    researchCheckpoint = latestValidatedCheckpoint(
       memory,
       'checkpoint',
-      runId
+      runId,
+      'findings'
     );
 
-    findings = researchCheckpoint?.content?.data?.findings;
-
-    if (!Array.isArray(findings)) {
+    if (!researchCheckpoint) {
       throw new Error('Research checkpoint not found');
     }
+
+    findings = researchCheckpoint.content.data.findings;
 
     console.log('Research findings:', findings.length);
   }
@@ -156,10 +149,11 @@ try {
 
   memory = harness.os.memory.list();
 
-  let reviewCheckpoint = latestEvent(
+  let reviewCheckpoint = latestValidatedCheckpoint(
     memory,
     'verified-findings',
-    runId
+    runId,
+    'verified'
   );
 
   if (reviewCheckpoint) {
@@ -183,10 +177,11 @@ try {
 
     memory = harness.os.memory.list();
 
-    reviewCheckpoint = latestEvent(
+    reviewCheckpoint = latestValidatedCheckpoint(
       memory,
       'verified-findings',
-      runId
+      runId,
+      'verified'
     );
 
     if (!reviewCheckpoint) {
@@ -195,7 +190,7 @@ try {
 
     console.log(
       'Verified findings:',
-      reviewResult.value?.verifiedCount
+      reviewCheckpoint.content.data.verified.length
     );
   }
 
