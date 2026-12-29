@@ -1,3 +1,4 @@
+
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -28,6 +29,7 @@ function startCrew(stage = '') {
 
   children.add(child);
   child.once('exit', () => children.delete(child));
+
   return child;
 }
 
@@ -39,8 +41,10 @@ function collectOutput(child, marker = null) {
 
     const finish = (error, value) => {
       if (settled) return;
+
       settled = true;
       clearTimeout(timer);
+
       child.stdout.off('data', onStdout);
       child.stderr.off('data', onStderr);
       child.off('error', onError);
@@ -52,6 +56,7 @@ function collectOutput(child, marker = null) {
 
     const onStdout = chunk => {
       const value = chunk.toString();
+
       output += value;
       process.stdout.write(value);
 
@@ -62,6 +67,7 @@ function collectOutput(child, marker = null) {
 
     const onStderr = chunk => {
       const value = chunk.toString();
+
       stderr += value;
       process.stderr.write(value);
     };
@@ -81,9 +87,17 @@ function collectOutput(child, marker = null) {
     };
 
     const timer = setTimeout(() => {
-      finish(new Error(
+      const error = new Error(
         `Timed out after ${TIMEOUT_MS / 1000} seconds.\n${stderr}`
-      ));
+      );
+
+      // Stop the worker immediately; the outer cleanup also
+      // waits for its exit before the test finishes.
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+
+      finish(error);
     }, TIMEOUT_MS);
 
     child.stdout.on('data', onStdout);
@@ -94,16 +108,24 @@ function collectOutput(child, marker = null) {
 }
 
 async function terminateCrew(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) {
+    children.delete(child);
+    return;
+  }
 
+  // Register the listener before sending the termination signal.
   const exited = once(child, 'exit');
+
   child.kill('SIGKILL');
+
   await exited;
   children.delete(child);
 }
 
 function assert(condition, message) {
-  if (!condition) throw new Error(message);
+  if (!condition) {
+    throw new Error(message);
+  }
 }
 
 function extractRunId(output) {
@@ -118,21 +140,25 @@ async function main() {
   console.log('\n--- Phase 1: Research checkpoint ---');
 
   const firstCrew = startCrew('research');
+
   const firstOutput = await collectOutput(
     firstCrew,
     'READY_FOR_INTERRUPTION'
   );
 
   const originalRunId = extractRunId(firstOutput);
+
   assert(originalRunId, 'First run ID was not found.');
 
   await terminateCrew(firstCrew);
+
   console.log('Research checkpoint saved; process terminated.');
 
   // Phase 2: Recover research, complete review, then interrupt.
   console.log('\n--- Phase 2: Review checkpoint ---');
 
   const secondCrew = startCrew('review');
+
   const secondOutput = await collectOutput(
     secondCrew,
     'READY_FOR_INTERRUPTION'
@@ -142,48 +168,58 @@ async function main() {
     extractRunId(secondOutput) === originalRunId,
     'Run ID changed during research recovery.'
   );
+
   assert(
     secondOutput.includes('Recovered research findings:'),
     'Research checkpoint was not recovered.'
   );
+
   assert(
     !secondOutput.includes('Documentation scan started'),
     'Research unexpectedly ran again.'
   );
+
   assert(
     secondOutput.includes('Independent review completed'),
     'Reviewer did not complete.'
   );
 
   await terminateCrew(secondCrew);
+
   console.log('Review checkpoint saved; process terminated.');
 
   // Phase 3: Recover both checkpoints and finish.
   console.log('\n--- Phase 3: Final recovery ---');
 
   const thirdCrew = startCrew();
+
   const thirdOutput = await collectOutput(thirdCrew);
 
   assert(
     extractRunId(thirdOutput) === originalRunId,
     'Run ID changed during final recovery.'
   );
+
   assert(
     thirdOutput.includes('Recovered research findings:'),
     'Research checkpoint was not recovered.'
   );
+
   assert(
     thirdOutput.includes('Recovered verified findings:'),
     'Review checkpoint was not recovered.'
   );
+
   assert(
     !thirdOutput.includes('Documentation scan started'),
     'Research ran again unexpectedly.'
   );
+
   assert(
     !thirdOutput.includes('Independent review started'),
     'Reviewer ran again unexpectedly.'
   );
+
   assert(
     thirdOutput.includes('Submitted findings:') &&
     thirdOutput.includes('Verified findings:'),
