@@ -1,3 +1,4 @@
+
 name: Omega Night Research Run
 
 on:
@@ -13,10 +14,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-  uses: actions/checkout@v6
-  with:
-    ref: main
-    fetch-depth: 1
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
