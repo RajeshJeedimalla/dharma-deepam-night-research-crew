@@ -1,5 +1,5 @@
-
 import { runRepository } from './repository-runner.js';
+import { RepositorySync } from '../github/repository-sync.js';
 
 export async function runRepositories(repositories, options = {}) {
   const enabledRepositories = repositories.filter(
@@ -8,6 +8,9 @@ export async function runRepositories(repositories, options = {}) {
 
   const results = [];
 
+  const repositorySync =
+    options.repositorySync ?? new RepositorySync();
+
   for (const repository of enabledRepositories) {
     console.log(`\n===== Repository: ${repository.id} =====`);
     console.log(`Path: ${repository.path}`);
@@ -15,14 +18,30 @@ export async function runRepositories(repositories, options = {}) {
     let result;
 
     try {
-      result = await runRepository(repository, options);
+      const syncResult = await repositorySync.sync(repository);
 
-      if (
-        !result ||
-        typeof result !== 'object' ||
-        typeof result.status !== 'string'
-      ) {
-        throw new Error('Repository runner returned an invalid result.');
+      if (!syncResult.success) {
+        result = {
+          repositoryId: repository.id,
+          status: 'skipped',
+          reason: syncResult.reason,
+          message: syncResult.message
+        };
+      } else {
+        result = await runRepository(repository, options);
+
+        if (
+          !result ||
+          typeof result !== 'object' ||
+          typeof result.status !== 'string'
+        ) {
+          throw new Error('Repository runner returned an invalid result.');
+        }
+
+        result = {
+          ...result,
+          synchronization: syncResult
+        };
       }
     } catch (error) {
       result = {
