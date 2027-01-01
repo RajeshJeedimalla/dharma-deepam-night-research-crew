@@ -9,7 +9,8 @@
   "scripts": {
     "test": "vitest run",
     "scan": "node src/cli.js",
-    "omega": "node src/omega/run-crew.js"
+    "omega": "node src/omega/run-crew.js",
+    "multi-repo": "node src/repositories/run-multi-repo.js"
   },
   "repository": {
     "type": "git",

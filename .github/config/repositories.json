@@ -1,0 +1,13 @@
+
+[
+  {
+    "id": "repository-one",
+    "path": "../../repositories/repository-one",
+    "enabled": false
+  },
+  {
+    "id": "repository-two",
+    "path": "../../repositories/repository-two",
+    "enabled": false
+  }
+]
