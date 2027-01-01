@@ -1,0 +1,16 @@
+name: Actions Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify runner startup
+        run: |
+          echo "GitHub Actions runner started successfully"
+          node --version
