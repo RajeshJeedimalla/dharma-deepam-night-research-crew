@@ -1,26 +1,29 @@
 
 import { describe, it, expect, vi } from 'vitest';
-
 import { getGitHubToken } from '../src/github/github-auth.js';
 import { GitHubClient } from '../src/github/github-client.js';
 
 describe('GitHub authentication', () => {
   it('returns a configured token', () => {
-    expect(
-      getGitHubToken({ GITHUB_TOKEN: 'test-token' })
-    ).toBe('test-token');
+    const token = getGitHubToken({
+      DHARMA_GITHUB_TOKEN: 'test-token'
+    });
+
+    expect(token).toBe('test-token');
   });
 
   it('rejects a missing token', () => {
     expect(() => getGitHubToken({})).toThrow(
-      'GITHUB_TOKEN is not configured'
+      'DHARMA_GITHUB_TOKEN is not configured'
     );
   });
 
   it('trims whitespace from the token', () => {
-    expect(
-      getGitHubToken({ GITHUB_TOKEN: ' test-token ' })
-    ).toBe('test-token');
+    const token = getGitHubToken({
+      DHARMA_GITHUB_TOKEN: '  test-token  '
+    });
+
+    expect(token).toBe('test-token');
   });
 });
 
@@ -29,7 +32,9 @@ describe('GitHubClient', () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ login: 'test-user' })
+      json: async () => ({
+        login: 'RajeshJeedimalla'
+      })
     });
 
     const client = new GitHubClient({
@@ -39,14 +44,16 @@ describe('GitHubClient', () => {
 
     const result = await client.request('/user');
 
-    expect(result.login).toBe('test-user');
+    expect(result.login).toBe('RajeshJeedimalla');
     expect(fetchMock).toHaveBeenCalledOnce();
 
     const [url, options] = fetchMock.mock.calls[0];
 
     expect(url.toString()).toBe('https://api.github.com/user');
     expect(options.headers.Authorization).toBe('Bearer test-token');
-    expect(options.headers.Accept).toBe('application/vnd.github+json');
+    expect(options.headers.Accept).toBe(
+      'application/vnd.github+json'
+    );
   });
 
   it('throws when GitHub API returns an error', async () => {
@@ -62,14 +69,15 @@ describe('GitHubClient', () => {
     });
 
     await expect(client.request('/user')).rejects.toThrow(
-      '401 Unauthorized'
+      'GitHub API request failed: 401 Unauthorized'
     );
   });
 
   it('returns null for HTTP 204', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
-      status: 204
+      status: 204,
+      statusText: 'No Content'
     });
 
     const client = new GitHubClient({
@@ -77,6 +85,8 @@ describe('GitHubClient', () => {
       fetch: fetchMock
     });
 
-    await expect(client.request('/user')).resolves.toBeNull();
+    const result = await client.request('/user');
+
+    expect(result).toBeNull();
   });
 });

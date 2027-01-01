@@ -7,10 +7,11 @@
     "test": "tests"
   },
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run tests",
     "scan": "node src/cli.js",
     "omega": "node src/omega/run-crew.js",
-    "multi-repo": "node src/repositories/run-multi-repo.js"
+    "multi-repo": "node src/repositories/run-multi-repo.js",
+    "register-repo": "node src/github/register-repository.js"
   },
   "repository": {
     "type": "git",
